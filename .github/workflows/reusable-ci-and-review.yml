@@ -1,0 +1,448 @@
+name: Reusable CI and review
+
+# Multi-project CI factory, published in the <org>/.github repository and
+# called from every project (see caller-ci.yml). Replace taza-labs below and
+# in caller-ci.yml with the real organization name.
+#
+# This file is pure orchestration: every non-trivial shell/Python body
+# lives in this repository under scripts/ and prompts/, checked out at
+# the same ref the caller pinned (github.action_ref) into .ci-factory.
+# The factory repository must be readable by caller workflows (public,
+# or checked out with the GitHub App token where the job mints one).
+#
+# Design: every independent check starts at t=0 on its own free provider.
+# Heavy Kotlin builds prefer the Oracle ARM64 workers, long OpenCode
+# reviews prefer the laptop runner; the selector action falls back to
+# GitHub-hosted runners when the self-hosted fleet is offline.
+# Security invariants:
+# - pull requests never push to the shared Gradle cache (isPush only on
+#   protected main pushes by a non-bot actor) — cache-poisoning guard;
+# - bot actors never trigger reviews or fixes — loop guard;
+# - /oc fix and /oc review only run for MEMBER/OWNER/COLLABORATOR authors.
+
+env:
+  FACTORY_DIR: .ci-factory
+  CITADEL_TAILSCALE_IP: "100.65.121.119"
+  GRADLE_CACHE_PORT: "5071"
+  GARAGE_S3_PORT: "3900"
+  GARAGE_REGION: citadel
+  CI_ARTIFACTS_BUCKET: ci-artifacts
+
+on:
+  workflow_call:
+    inputs:
+      org:
+        description: Organization owning the self-hosted runner fleet
+        type: string
+        default: taza-labs
+    secrets:
+      RUNNER_CHECK_TOKEN:
+        required: false
+      OPENCODE_API_KEY:
+        required: false
+      TS_AUTHKEY:
+        required: false
+      GRADLE_CACHE_USER:
+        required: false
+      GRADLE_CACHE_PASSWORD:
+        required: false
+      GARAGE_KEY_ID:
+        required: false
+      GARAGE_SECRET_KEY:
+        required: false
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+
+jobs:
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+      kotlin: ${{ steps.filter.outputs.kotlin }}
+      android: ${{ steps.filter.outputs.android }}
+      ios: ${{ steps.filter.outputs.ios }}
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        # paths-filter only understands push/pull_request payloads; on
+        # issue_comment it yields no outputs instead of failing the run.
+        continue-on-error: true
+        with:
+          filters: |
+            docs_only:
+              - '**/*.md'
+              - 'docs/**'
+              - 'LICENSE*'
+            kotlin:
+              - '**/*.kt'
+              - '**/*.kts'
+              - 'gradle/**'
+              - 'build.gradle*'
+              - 'settings.gradle*'
+            android:
+              - '**/AndroidManifest.xml'
+              - 'app/src/androidTest/**'
+              - '**/android/**'
+            ios:
+              - 'ios/**'
+              - '**/*.swift'
+              - '**/Package.swift'
+              - '**/*.xcodeproj/**'
+              - '**/*.xcworkspace/**'
+            docker:
+              - '**/Dockerfile*'
+              - '**/docker-compose*.yml'
+              - '**/docker-compose*.yaml'
+              - '**/compose.yaml'
+              - '**/compose.yml'
+
+  route:
+    name: Route self-hosted runners
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    if: always()
+    outputs:
+      kotlin_runner: ${{ steps.select-kotlin.outputs.runner }}
+      review_runner: ${{ steps.select-review.outputs.runner }}
+    steps:
+      - id: select-kotlin
+        uses: Marceltov/self-hosted-runner-selector@v1
+        with:
+          org: ${{ inputs.org }}
+          primary-labels: self-hosted,oracle,heavy-kotlin
+          fallback-labels: ubuntu-latest
+          token: ${{ secrets.RUNNER_CHECK_TOKEN }}
+      - id: select-review
+        uses: Marceltov/self-hosted-runner-selector@v1
+        with:
+          org: ${{ inputs.org }}
+          primary-labels: self-hosted,local,opencode
+          fallback-labels: ubuntu-slim
+          token: ${{ secrets.RUNNER_CHECK_TOKEN }}
+
+  triage:
+    name: Fast review triage
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true'
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash "$FACTORY_DIR/scripts/ci/triage.sh"
+
+  kotlin-build-test:
+    name: Kotlin build and tests
+    runs-on: ${{ fromJson(needs.route.outputs.kotlin_runner) }}
+    timeout-minutes: 30
+    needs: [changes, route]
+    if: needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.android == 'true')
+    concurrency:
+      group: kotlin-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      GRADLE_CACHE_USER: ${{ secrets.GRADLE_CACHE_USER }}
+      GRADLE_CACHE_PASSWORD: ${{ secrets.GRADLE_CACHE_PASSWORD }}
+      GARAGE_KEY_ID: ${{ secrets.GARAGE_KEY_ID }}
+      GARAGE_SECRET_KEY: ${{ secrets.GARAGE_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+      - name: Join the tailnet for the citadel caches (hosted fallbacks only; Oracle is pre-joined)
+        if: secrets.TS_AUTHKEY != '' && runner.environment == 'github-hosted'
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_HOSTNAME: ephemeral-kotlin
+        run: bash "$FACTORY_DIR/scripts/tailscale-up.sh"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build and test with the remote build cache
+        env:
+          # Push rights: protected main only, never pull requests or bots.
+          CI_PUSH_CACHE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && !endsWith(github.actor, '[bot]')) && 'true' || 'false' }}
+          CI_CACHE_PREFIX: ${{ github.repository }}
+        run: ./gradlew check --build-cache --parallel
+      - name: Publish test reports to Garage S3
+        if: always() && env.GARAGE_KEY_ID != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.GARAGE_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_SECRET_KEY }}
+        run: bash "$FACTORY_DIR/scripts/ci/publish-reports.sh"
+
+  static-lint:
+    name: Static lint (detekt, ktlint)
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.kotlin == 'true'
+    concurrency:
+      group: lint-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Join the tailnet for the citadel caches
+        if: secrets.TS_AUTHKEY != ''
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_HOSTNAME: ephemeral-lint
+        run: bash "$FACTORY_DIR/scripts/tailscale-up.sh"
+      - name: Run detekt and ktlint when configured
+        env:
+          GRADLE_CACHE_USER: ${{ secrets.GRADLE_CACHE_USER }}
+          GRADLE_CACHE_PASSWORD: ${{ secrets.GRADLE_CACHE_PASSWORD }}
+          CI_PUSH_CACHE: 'false'
+        run: bash "$FACTORY_DIR/scripts/ci/static-lint.sh"
+
+  ios-simulator:
+    name: iOS simulator tests
+    runs-on: macos-latest
+    timeout-minutes: 45
+    needs: changes
+    # Quota steering: when the org variable points macOS work to Codemagic
+    # or Azure, those external pipelines own this check instead.
+    if: >-
+      needs.changes.outputs.docs_only != 'true' &&
+      (needs.changes.outputs.ios == 'true' || needs.changes.outputs.kotlin == 'true') &&
+      vars.PREFERRED_MAC_PROVIDER != 'codemagic' && vars.PREFERRED_MAC_PROVIDER != 'azure'
+    concurrency:
+      group: ios-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+      - name: Join the tailnet to read the citadel Gradle cache (macOS kernel-tun daemon)
+        if: secrets.TS_AUTHKEY != ''
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_HOSTNAME: ephemeral-ios
+        run: bash "$FACTORY_DIR/scripts/tailscale-up.sh"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run iOS simulator tests (no signing)
+        env:
+          GRADLE_CACHE_USER: ${{ secrets.GRADLE_CACHE_USER }}
+          GRADLE_CACHE_PASSWORD: ${{ secrets.GRADLE_CACHE_PASSWORD }}
+          CI_PUSH_CACHE: 'false'
+          CI_CACHE_PREFIX: ${{ github.repository }}-macos-arm64
+        run: bash "$FACTORY_DIR/scripts/ci/ios-test.sh"
+
+  docker-image:
+    name: Docker image build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    concurrency:
+      group: docker-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+      - name: Build the image when a Dockerfile is present
+        run: bash "$FACTORY_DIR/scripts/ci/docker-build.sh"
+
+  opencode-review:
+    name: OpenCode deep review
+    runs-on: ${{ fromJson(needs.route.outputs.review_runner) }}
+    timeout-minutes: 20
+    needs: [route, triage]
+    if: >-
+      always() && needs.route.result == 'success' &&
+      !endsWith(github.actor, '[bot]') &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+        (github.event.action == 'ready_for_review' ||
+         (github.event.action == 'labeled' && github.event.label.name == 'ai-review') ||
+         (github.event.action == 'opened' && needs.triage.outputs.proceed == 'true'))) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null &&
+        contains(github.event.comment.body, '/oc review') &&
+        contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+    concurrency:
+      group: review-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Mint the GitHub App token (posts as <bot>[bot])
+        if: secrets.APP_ID != ''
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+          token: ${{ steps.app-token.outputs.token || github.token }}
+      - name: Check out the PR head for comment-triggered reviews
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh pr checkout "${{ github.event.issue.number }}"
+      - name: Join the tailnet for Garage (GitHub-hosted fallbacks only; the laptop is pre-joined)
+        if: secrets.TS_AUTHKEY != '' && runner.environment == 'github-hosted'
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_HOSTNAME: ephemeral-review
+        run: bash "$FACTORY_DIR/scripts/tailscale-up.sh"
+      - name: Fetch CI reports from Garage S3
+        if: secrets.GARAGE_KEY_ID != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.GARAGE_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_SECRET_KEY }}
+          SRC_SHA: ${{ github.sha }}
+          SRC_SHA2: ${{ github.event.pull_request.head.sha }}
+        run: bash "$FACTORY_DIR/scripts/ci/fetch-reports.sh"
+      - name: Install OpenCode
+        run: |
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Ensure the locked-down review agent exists
+        run: bash "$FACTORY_DIR/scripts/ci/bootstrap-review-agent.sh"
+      - name: Run the static deep review
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          PROMPT_FILE: ${{ env.FACTORY_DIR }}/prompts/review.md
+        run: bash "$FACTORY_DIR/scripts/ci/run-review.sh"
+      - name: Publish the review (GitHub App identity when available)
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 "$FACTORY_DIR/scripts/post-review.py"
+
+  oc-fix:
+    name: OpenCode auto-fix (/oc fix)
+    runs-on: ${{ fromJson(needs.route.outputs.kotlin_runner) }}
+    timeout-minutes: 30
+    needs: route
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/oc fix') &&
+      !endsWith(github.actor, '[bot]') &&
+      contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    concurrency:
+      group: oc-fix-${{ github.workflow }}-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Mint the GitHub App token (push identity)
+        if: secrets.APP_ID != ''
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+      - name: Check out the CI factory (this repository)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.org }}/.github
+          ref: ${{ github.action_ref }}
+          path: .ci-factory
+          token: ${{ steps.app-token.outputs.token || github.token }}
+      - name: Check out the PR branch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh pr checkout "${{ github.event.issue.number }}"
+      - name: Join the tailnet for the citadel caches (hosted fallbacks only; Oracle is pre-joined)
+        if: secrets.TS_AUTHKEY != '' && runner.environment == 'github-hosted'
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_HOSTNAME: ephemeral-ocfix
+        run: bash "$FACTORY_DIR/scripts/tailscale-up.sh"
+      - name: Fetch failure logs from Garage S3
+        if: secrets.GARAGE_KEY_ID != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.GARAGE_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_SECRET_KEY }}
+        run: bash "$FACTORY_DIR/scripts/ci/fetch-reports.sh"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install OpenCode
+        run: |
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Apply the minimal fix (Oracle worker, warm Gradle)
+        id: fix
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          PROMPT_FILE: ${{ env.FACTORY_DIR }}/prompts/fix.md
+        run: bash "$FACTORY_DIR/scripts/ci/oc-fix-apply.sh"
+      - name: Verify the fix compiles green
+        if: steps.fix.outputs.skip != 'true'
+        env:
+          GRADLE_CACHE_USER: ${{ secrets.GRADLE_CACHE_USER }}
+          GRADLE_CACHE_PASSWORD: ${{ secrets.GRADLE_CACHE_PASSWORD }}
+          CI_PUSH_CACHE: 'false'
+        run: ./gradlew test --build-cache --parallel
+      - name: Commit and push the fix to the PR branch
+        if: steps.fix.outputs.skip != 'true' && steps.app-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: bash "$FACTORY_DIR/scripts/ci/oc-fix-push.sh"

@@ -1,0 +1,29 @@
+name: CI
+
+# Minimal caller for the org factory: copy to .github/workflows/ci.yml in
+# every project, replace taza-labs, add the settings snippet and the
+# secrets (see templates/README.md). Fork pull requests never run on
+# self-hosted runners: keep that org setting enabled in GitHub settings.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: CI and review
+    uses: taza-labs/.github/.github/workflows/reusable-ci-and-review.yml@v1
+    secrets: inherit
